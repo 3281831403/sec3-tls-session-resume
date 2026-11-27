@@ -7,6 +7,7 @@ session layer can stay independent of any particular wire format.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 from typing import Any
 
@@ -73,6 +74,8 @@ def check_ticket_times(ticket: dict, now: int, policy: dict) -> bool:
 
     if now < issued_at - skew:
         return False
+    if now > expires_at + skew:
+        return False
     if max_age is not None and now - issued_at > max_age + skew:
         return False
     return True
@@ -89,9 +92,9 @@ def check_ticket_key(ticket: dict, server_key_id: str) -> bool:
     if not isinstance(server_key_id, str) or not server_key_id.strip():
         return False
 
-    key_family = key_id.rsplit(".", 1)[0]
-    server_family = server_key_id.rsplit(".", 1)[0]
-    return key_family == server_family
+    # Exact binding only: a ticket minted under one server key must never be
+    # accepted under a rotated or neighbouring key, even within the same family.
+    return hmac.compare_digest(key_id, server_key_id)
 
 
 def check_identity(ticket: dict, cert: Any) -> bool:
@@ -104,7 +107,11 @@ def check_identity(ticket: dict, cert: Any) -> bool:
         return False
 
     actual = _identity_digest(cert)
-    return bool(actual) and len(expected) == len(actual)
+    if not actual:
+        return False
+    # Full digest comparison: a different or revoked client certificate yields
+    # a different fingerprint and must fail resumption.
+    return hmac.compare_digest(expected, actual)
 
 
 def check_strength(ticket: dict, policy: dict) -> bool:
@@ -115,7 +122,17 @@ def check_strength(ticket: dict, policy: dict) -> bool:
     policy = policy if isinstance(policy, dict) else {}
     allowed_suites = policy.get("allowed_suites", ())
     suite = ticket.get("cipher_suite")
-    return suite in allowed_suites
+    if suite not in allowed_suites:
+        return False
+
+    min_strength = policy.get("min_strength")
+    if min_strength is not None:
+        if not _is_number(min_strength) or min_strength < 0:
+            return False
+        strength = ticket.get("strength")
+        if not _is_number(strength) or strength < min_strength:
+            return False
+    return True
 
 
 def resume(
@@ -130,6 +147,20 @@ def resume(
     if issues:
         return _rejected(ticket, "invalid ticket: " + "; ".join(issues), now)
 
+    # 1. The ticket must still be inside its validity interval.
+    if not check_ticket_times(ticket, now, policy):
+        return _rejected(ticket, "ticket expired or not yet valid", now)
+
+    # 2. The ticket must be bound to exactly this server key.
+    if not check_ticket_key(ticket, server_key_id):
+        return _rejected(ticket, "ticket not bound to this server key", now)
+
+    # 3. The presented client identity must be re-verified against the ticket;
+    #    a revoked or replaced certificate fails here.
+    if not check_identity(ticket, cert):
+        return _rejected(ticket, "client identity does not match ticket", now)
+
+    # 4. Resumed parameters must not be weaker than the original session.
     if not check_strength(ticket, policy):
         return _rejected(ticket, "resumption strength below policy", now)
 
@@ -158,6 +189,10 @@ def validate_ticket(ticket: dict) -> list[str]:
     if not isinstance(key_id, str) or not key_id.strip():
         issues.append("missing key_id")
 
+    identity_digest = ticket.get("identity_digest")
+    if not isinstance(identity_digest, str) or not identity_digest.strip():
+        issues.append("missing identity_digest")
+
     return issues
 
 
@@ -167,17 +202,19 @@ def resume_batch(requests: list[dict], policy: dict) -> dict:
         requests = []
 
     results: list[dict] = []
-    batch_ticket = requests[0].get("ticket") if requests and isinstance(requests[0], dict) else None
     for request in requests:
         if not isinstance(request, dict):
             results.append(_rejected(None, "invalid batch request", None))
             continue
+        # Every connection is validated independently against its own ticket,
+        # certificate, server key and timestamp.
+        now = request.get("now")
         results.append(
             resume(
-                batch_ticket,
+                request.get("ticket"),
                 request.get("cert"),
                 request.get("server_key_id"),
-                request.get("now"),
+                now,
                 policy,
             )
         )
